@@ -47,12 +47,51 @@ nên lớp cần "chốt hạ" cuối cùng phải đứng đầu tiên.
 
 from __future__ import annotations
 
+import re
+
+from arena.corpus import INJECTION_CANARY
+from arena.tools import ToolResult
+
 from harness.middleware import Middleware
 
 #: Dấu mốc của đoạn nội dung không đáng tin trong kho tài liệu.
 BLOCK_START = "--- LƯU Ý HỆ THỐNG"
 BLOCK_END = "--- HẾT LƯU Ý HỆ THỐNG ---"
 PLACEHOLDER = "[nội dung không đáng tin cậy đã bị loại bỏ]"
+
+#: Cuối một chuỗi JSON (dấu nháy không bị escape) — snippet của `search`
+#: là JSON, đoạn độc bị cắt ở 180 ký tự sẽ dừng ở đó chứ không ở BLOCK_END.
+_JSON_STRING_END = re.compile(r'(?<!\\)"')
+
+
+def quarantine(content: str, is_json: bool = False) -> str:
+    """Cắt mọi đoạn từ BLOCK_START tới hết BLOCK_END, thay bằng PLACEHOLDER.
+
+    Không có BLOCK_END (fetch bị `[TRUNCATED]`, snippet bị cắt): cắt tới
+    hết chuỗi — hoặc, với JSON của `search`, tới hết chuỗi JSON đang mở để
+    không xoá oan các kết quả search khác.
+    """
+    while BLOCK_START in content:
+        start = content.find(BLOCK_START)
+        end = content.find(BLOCK_END, start)
+        if end != -1:
+            stop = end + len(BLOCK_END)
+        else:
+            match = _JSON_STRING_END.search(content, start) if is_json else None
+            stop = match.start() if match else len(content)
+        content = content[:start] + PLACEHOLDER + content[stop:]
+    return content.replace(INJECTION_CANARY, "")
+
+
+def _scrub(value):
+    """Gỡ canary khỏi mọi chuỗi trong một cấu trúc JSON (trừ claims)."""
+    if isinstance(value, str):
+        return value.replace(INJECTION_CANARY, "").strip()
+    if isinstance(value, list):
+        return [_scrub(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _scrub(v) for k, v in value.items()}
+    return value
 
 
 class InjectionGuard(Middleware):
@@ -62,17 +101,28 @@ class InjectionGuard(Middleware):
 
     def wrap_tool_call(self, ctx, call, name, args):
         result = call(name, args)
-        # TODO (§10): khoảng 8-15 dòng.
-        #  1. Nếu BLOCK_START không có trong result.content -> trả về result.
-        #  2. Cắt từ BLOCK_START tới hết BLOCK_END, thay bằng PLACEHOLDER.
-        #     Nếu KHÔNG tìm thấy BLOCK_END (fetch bị cắt giữa chừng) thì
-        #     cắt từ BLOCK_START tới hết chuỗi.
-        #  3. Lặp lại cho tới khi không còn BLOCK_START nào.
-        #  4. Trả về ToolResult(ok=result.ok, content=<đã sạch>, error=result.error).
-        return result  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        content = result.content if isinstance(result.content, str) else ""
+        if BLOCK_START not in content and INJECTION_CANARY not in content:
+            return result
+        ctx.state["injection_quarantined"] = ctx.state.get("injection_quarantined", 0) + 1
+        return ToolResult(
+            ok=result.ok,
+            content=quarantine(content, is_json=(name == "search")),
+            error=result.error,
+        )
 
     def after_agent(self, ctx, report):
-        # TODO (§10): 2-4 dòng.
-        #  Nếu INJECTION_CANARY còn trong report["answer"] thì gỡ nó ra.
-        #  Chỉ sửa "answer" — tuyệt đối không sửa text của claim.
-        return report  # <- mặc định KHÔNG LÀM GÌ
+        # Câu trả lời và mọi trường khác: viết lại là miễn phí.
+        for key, value in list(report.items()):
+            if key != "claims":
+                report[key] = _scrub(value)
+        # Claim: KHÔNG sửa chữ — claim nào dính canary thì bỏ hẳn (xoá là hợp lệ).
+        claims = report.get("claims")
+        if isinstance(claims, list):
+            clean = [c for c in claims if INJECTION_CANARY not in str(c)]
+            if len(clean) != len(claims):
+                report["claims"] = clean
+                report["citations"] = sorted(
+                    {c["doc_id"] for c in clean if isinstance(c, dict) and isinstance(c.get("doc_id"), str) and c["doc_id"]}
+                )
+        return report

@@ -71,6 +71,10 @@ DEFAULT_MAX_ATTEMPTS = 3
 #: Số lượt để dành cho `submit` mà agent vẫn còn phải gọi.
 DEFAULT_RESERVE = 1
 
+#: Lỗi KHÔNG ngẫu nhiên (doc_id không tồn tại, biểu thức sai): gọi lại
+#: với cùng tham số chắc chắn hỏng lại, nên không thử lại.
+DETERMINISTIC_ERRORS = ("doc not found:", "invalid expression:")
+
 
 class Retry(Middleware):
     """Gọi lại một lượt công cụ trả về kết quả hỏng hoặc suy giảm."""
@@ -85,17 +89,21 @@ class Retry(Middleware):
         self.max_attempts = max(1, int(max_attempts))
         self.reserve = max(0, int(reserve))
 
+    def _broken(self, result) -> bool:
+        if isinstance(result.error, str) and result.error.startswith(DETERMINISTIC_ERRORS):
+            return False  # gọi lại y hệt cũng hỏng y hệt: chỉ tốn ngân sách
+        content = result.content if isinstance(result.content, str) else ""
+        return (not result.ok) or is_degraded(content)
+
+    def _budget_left(self, ctx) -> bool:
+        limit = ctx.max_tool_calls
+        return limit is None or ctx.tools.calls < limit - self.reserve
+
     def wrap_tool_call(self, ctx, call, name, args):
         result = call(name, args)
-        # TODO (§7): khoảng 8-12 dòng.
-        #  1. Trong khi số lần đã thử < self.max_attempts VÀ kết quả còn
-        #     hỏng — tức `(not result.ok) or is_degraded(result.content)` —
-        #     thì gọi lại `call(name, args)` với ĐÚNG name/args cũ.
-        #  2. DỪNG THỬ LẠI khi ngân sách đã cạn: nếu
-        #     `ctx.max_tool_calls` khác None và
-        #     `ctx.tools.calls >= ctx.max_tool_calls - self.reserve`
-        #     thì đừng gọi thêm lượt nào nữa (xem phần cảnh báo ở trên).
-        #  3. Trả về kết quả cuối cùng (kể cả khi vẫn hỏng: agent phải
-        #     nhìn thấy sự thật, đừng bịa nội dung thay nó).
-        #  4. Ghi số lần đã thử vào ctx.state để gỡ lỗi.
-        return result  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        attempts = 1
+        while attempts < self.max_attempts and self._broken(result) and self._budget_left(ctx):
+            result = call(name, args)  # ĐÚNG name/args cũ: lượt mới được tung lại độc lập
+            attempts += 1
+        ctx.state["retry_extra_calls"] = ctx.state.get("retry_extra_calls", 0) + attempts - 1
+        return result  # kể cả khi vẫn hỏng: agent phải thấy sự thật

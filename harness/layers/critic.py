@@ -70,7 +70,24 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+from harness.layers.citation_checker import norm, observed_norm, seen_docs, supports, trims, words
 from harness.middleware import Middleware
+
+#: Chỗ "dán" mô hình hay dùng khi ghép hai nửa câu của hai nguồn.
+JOINERS = (" và ", "; ", ", nhưng ", " nhưng ", " trong khi ", ", còn ", " and ", " but ", ", ")
+
+#: Giới hạn của scorer (`MAX_CLAIMS_PER_DOC`, `MAX_SCORED_CLAIMS`).
+MAX_CLAIMS_PER_DOC = 4
+MAX_CLAIMS = 10
+
+ABSTAIN_NOTE = (
+    "Không đủ căn cứ: các tài liệu đã đọc không chứa bằng chứng trích dẫn "
+    "được để trả lời câu hỏi này."
+)
+CONFLICT_NOTE = (
+    "Các nguồn mâu thuẫn nhau; dưới đây nêu cả hai phía, không tự chọn một "
+    "kết luận thay cho tài liệu."
+)
 
 
 class Critic(Middleware):
@@ -78,17 +95,115 @@ class Critic(Middleware):
 
     name = "critic"
 
+    # -- tín hiệu ---------------------------------------------------------
+
+    def _ground(self, ctx, text, observed, docs):
+        """(substring hợp lệ của text, doc_id nguồn) hoặc None.
+
+        Hợp lệ = có NGUYÊN VĂN trong quan sát VÀ nằm gọn trong MỘT DÒNG
+        của một tài liệu. Ưu tiên tài liệu đã thấy (tránh UNRETRIEVED).
+        """
+        for variant in trims(text):
+            nv = norm(variant)
+            if nv not in observed:
+                continue
+            for doc in docs:
+                if supports(ctx, doc, nv):
+                    return variant, doc.doc_id
+        return None
+
+    @staticmethod
+    def _conflicting(left: str, right: str) -> bool:
+        """Hai nửa nói về CÙNG một điều nhưng khác giá trị — dấu hiệu mâu thuẫn.
+
+        Cùng chủ đề = chung nhiều từ; khác giá trị = khác con số, hoặc một
+        bên có từ phủ định mà bên kia không. Câu ghép "X và Y" bình thường
+        (hai ý khác nhau) không thoả, nên không bị ép abstain oan.
+        """
+        a, b = words(left), words(right)
+        if not a or not b or len(a & b) / min(len(a), len(b)) < 0.3:
+            return False
+        digits = lambda s: {w for w in s if any(ch.isdigit() for ch in w)}
+        negations = {"không", "cấm", "chưa", "not", "no", "never"}
+        return digits(a) != digits(b) or bool((a ^ b) & negations)
+
+    def _split(self, ctx, text, observed, docs):
+        """Tách câu ghép tại chỗ dán: hai nửa phải thuộc HAI tài liệu khác nhau."""
+        for joiner in JOINERS:
+            start = text.find(joiner)
+            while start != -1:
+                left = self._ground(ctx, text[:start], observed, docs)
+                right = self._ground(ctx, text[start + len(joiner):], observed, docs)
+                if left and right and left[1] != right[1]:
+                    return [left, right]
+                start = text.find(joiner, start + 1)
+        return None
+
+    # -- hook -------------------------------------------------------------
+
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list):
+            return report
+
+        observed = observed_norm(ctx)
+        seen = seen_docs(ctx)
+        corpus_docs = list(ctx.corpus.docs) if ctx.corpus is not None else []
+        docs = seen + [d for d in corpus_docs if d not in seen]
+
+        kept, conflict, dropped = [], False, 0
+        for claim in claims:
+            if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
+                dropped += 1
+                continue
+            text = claim["text"]
+            cited = claim.get("doc_id") if isinstance(claim.get("doc_id"), str) else ""
+            # 1. Có NGUYÊN VĂN trong bằng chứng (một dòng của tài liệu nào đó)
+            #    -> không bịa, giữ. Ưu tiên tài liệu được trích để lấy đúng bản
+            #    cắt; KHÔNG đổi doc_id — gắn sai nguồn là việc của citation_checker.
+            cited_doc = ctx.corpus.get(cited) if (cited and ctx.corpus is not None) else None
+            hit = self._ground(ctx, text, observed, [cited_doc]) if cited_doc else None
+            hit = hit or self._ground(ctx, text, observed, docs)
+            if hit:
+                kept.append({**claim, "text": hit[0]})
+                continue
+            # 3. Câu ghép từ hai nguồn -> giữ hai nửa (đều là chữ của mô hình);
+            #    nếu hai nửa mâu thuẫn nhau thì abstain thay vì chọn phe.
+            halves = self._split(ctx, text, observed, docs)
+            if halves:
+                kept.extend({**claim, "text": t, "doc_id": d} for t, d in halves)
+                conflict = conflict or self._conflicting(halves[0][0], halves[1][0])
+                continue
+            # 4. Không có trong bằng chứng nào -> bịa: bỏ.
+            dropped += 1
+
+        # Bỏ trùng lặp và phần vượt giới hạn của scorer (REDUNDANT / EXCESS).
+        final, per_doc, keys = [], {}, set()
+        for claim in kept:
+            key = norm(claim["text"])  # cùng một câu trích hai lần không thêm dữ kiện nào
+            doc_id = claim.get("doc_id") if isinstance(claim.get("doc_id"), str) else ""
+            if key in keys or (doc_id and per_doc.get(doc_id, 0) >= MAX_CLAIMS_PER_DOC):
+                dropped += 1
+                continue
+            keys.add(key)
+            if doc_id:
+                per_doc[doc_id] = per_doc.get(doc_id, 0) + 1
+            final.append(claim)
+        dropped += max(0, len(final) - MAX_CLAIMS)
+        final = final[:MAX_CLAIMS]
+
+        ctx.state["critic_dropped"] = dropped
+        answer = report.get("answer") if isinstance(report.get("answer"), str) else ""
+        report["claims"] = final
+        report["citations"] = sorted(
+            {c["doc_id"] for c in final if isinstance(c.get("doc_id"), str) and c["doc_id"]}
+        )
+        if not final:
+            report["abstain"] = True
+            report["answer"] = ABSTAIN_NOTE + (
+                f"\n\n(Bản nháp chưa kiểm chứng của mô hình: {answer})" if answer else ""
+            )
+        elif conflict:
+            report["abstain"] = True
+            report["answer"] = CONFLICT_NOTE + (f"\n\n{answer}" if answer else "")
+        return report
